@@ -8,7 +8,7 @@ if [ ! -f "$JAR" ]; then
   "$ROOT_DIR/build.sh"
 fi
 
-PORT="${1:-8080}"
-DATA_FILE="${2:-$ROOT_DIR/data/thoughts.jsonl}"
+PORT="${1:-${PORT:-8080}}"
+DATA_FILE="${2:-${DATA_FILE:-$ROOT_DIR/data/thoughts.jsonl}}"
 
 java -jar "$JAR" "$PORT" "$DATA_FILE"

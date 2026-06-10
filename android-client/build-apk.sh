@@ -7,6 +7,7 @@ SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/homebrew/share/android-comman
 ANDROID_JAR="$SDK_ROOT/platforms/android-36/android.jar"
 BUILD_TOOLS="$SDK_ROOT/build-tools/36.0.0"
 KEYSTORE="$ROOT_DIR/debug.keystore"
+DEFAULT_SERVER_URL="${DEFAULT_SERVER_URL:-http://10.0.2.2:8080}"
 
 if [ ! -f "$ANDROID_JAR" ]; then
   echo "Missing Android platform: $ANDROID_JAR" >&2
@@ -14,7 +15,18 @@ if [ ! -f "$ANDROID_JAR" ]; then
 fi
 
 rm -rf "$BUILD_DIR"
-mkdir -p "$BUILD_DIR/compiled" "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR/dex"
+mkdir -p "$BUILD_DIR/compiled" "$BUILD_DIR/gen" "$BUILD_DIR/generated-buildconfig/com/thinkinabout" "$BUILD_DIR/classes" "$BUILD_DIR/dex"
+
+cat > "$BUILD_DIR/generated-buildconfig/com/thinkinabout/BuildConfig.java" <<EOF
+package com.thinkinabout;
+
+public final class BuildConfig {
+    public static final String DEFAULT_SERVER_URL = "$DEFAULT_SERVER_URL";
+
+    private BuildConfig() {
+    }
+}
+EOF
 
 "$BUILD_TOOLS/aapt2" compile --dir "$ROOT_DIR/src/main/res" -o "$BUILD_DIR/compiled/resources.zip"
 "$BUILD_TOOLS/aapt2" link \
@@ -30,7 +42,7 @@ mkdir -p "$BUILD_DIR/compiled" "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR
 javac_sources=()
 while IFS= read -r -d '' file; do
   javac_sources+=("$file")
-done < <(find "$ROOT_DIR/src/main/java" "$BUILD_DIR/gen" -name '*.java' -print0)
+done < <(find "$ROOT_DIR/src/main/java" "$BUILD_DIR/gen" "$BUILD_DIR/generated-buildconfig" -name '*.java' -print0)
 
 javac -encoding UTF-8 -source 17 -target 17 \
   -classpath "$ANDROID_JAR" \

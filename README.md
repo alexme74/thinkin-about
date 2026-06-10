@@ -23,13 +23,22 @@ The Android emulator can reach a server running on this Mac at `http://10.0.2.2:
 ```sh
 ./server/build.sh
 ./android-client/build-apk.sh
+./android-client/build-release-apk.sh
 ```
 
-The APK is created at:
+The debug APK is created at:
 
 ```sh
 android-client/build/ThinkinAbout-debug.apk
 ```
+
+The signed release APK is created at:
+
+```sh
+android-client/build/ThinkinAbout-release.apk
+```
+
+The release build uses `android-client/release.keystore` and `android-client/release-signing.properties`. Both are intentionally ignored by Git. Keep them backed up; Android updates must be signed with the same key.
 
 ## Run locally
 
@@ -71,6 +80,28 @@ curl 'http://localhost:8080/thoughts?clientId=demo-client'
 ```
 
 The server returns `activeSimilarCount` for history rows, `remainingToday` after posting, and `429 daily_limit_reached` after the third thought in the same UTC day.
+
+## Deploy Server
+
+This repo includes a root `Dockerfile` and `render.yaml` for Render Web Services.
+
+Render is a practical first deployment target because it can deploy Docker web services from GitHub and gives each web service an HTTPS `onrender.com` URL. The server reads the `PORT` environment variable, which Render sets for web services.
+
+Steps:
+
+```sh
+git push -u origin main
+```
+
+Then in Render:
+
+1. Create a new Blueprint from this GitHub repository, or create a new Web Service.
+2. Use Docker runtime.
+3. Health check path: `/health`.
+4. After deploy, open `https://YOUR-SERVICE.onrender.com/health`.
+5. In the Android app, open the options menu > `Connection` and set the deployed HTTPS URL.
+
+Important Render free-tier notes: free web services can spin down after idle time, and free local filesystem storage is ephemeral. That is acceptable for a prototype where thoughts are only active for 30 minutes. For production persistence, move thought storage to Postgres.
 
 ## GitHub
 

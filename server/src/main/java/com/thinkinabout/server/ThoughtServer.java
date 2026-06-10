@@ -42,7 +42,7 @@ public final class ThoughtServer {
     }
 
     public static void main(String[] args) throws IOException {
-        int port = args.length > 0 ? Integer.parseInt(args[0]) : DEFAULT_PORT;
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : envPort();
         Path dataFile = args.length > 1 ? Path.of(args[1]) : Path.of("data", "thoughts.jsonl");
 
         ThoughtServer app = new ThoughtServer(dataFile);
@@ -56,6 +56,14 @@ public final class ThoughtServer {
 
         System.out.println("Thinkin' About server listening on http://0.0.0.0:" + port);
         System.out.println("Persisting thoughts to " + dataFile.toAbsolutePath());
+    }
+
+    private static int envPort() {
+        String port = System.getenv("PORT");
+        if (port == null || port.isBlank()) {
+            return DEFAULT_PORT;
+        }
+        return Integer.parseInt(port);
     }
 
     private void handleHealth(HttpExchange exchange) throws IOException {

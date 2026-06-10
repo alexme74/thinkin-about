@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: thinkin-about
+    runtime: docker
+    plan: free
+    healthCheckPath: /health

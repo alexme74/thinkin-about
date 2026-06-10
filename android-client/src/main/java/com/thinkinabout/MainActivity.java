@@ -39,7 +39,7 @@ public final class MainActivity extends Activity {
     private static final String KEY_SERVER_URL = "server_url";
     private static final String KEY_CLIENT_ID = "client_id";
     private static final String KEY_DARK = "dark";
-    private static final String DEFAULT_SERVER_URL = "http://10.0.2.2:8080";
+    private static final String DEFAULT_SERVER_URL = BuildConfig.DEFAULT_SERVER_URL;
 
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());

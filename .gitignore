@@ -4,5 +4,7 @@ server/build/
 server/data/
 android-client/build/
 android-client/debug.keystore
+android-client/release.keystore
+android-client/release-signing.properties
 *.class
 *.apk
