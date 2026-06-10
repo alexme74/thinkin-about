@@ -9,15 +9,21 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
@@ -25,6 +31,8 @@ import java.util.concurrent.Executors;
 public final class ThoughtServer {
     private static final int DEFAULT_PORT = 8080;
     private static final int MAX_THOUGHT_LENGTH = 1000;
+    private static final int DAILY_LIMIT = 3;
+    private static final Duration ACTIVE_WINDOW = Duration.ofMinutes(30);
 
     private final Path dataFile;
     private final List<Thought> thoughts = new ArrayList<>();
@@ -55,7 +63,9 @@ public final class ThoughtServer {
             send(exchange, 405, jsonError("method_not_allowed"));
             return;
         }
-        send(exchange, 200, "{\"ok\":true,\"thoughtCount\":" + thoughts.size() + "}");
+        send(exchange, 200, "{\"ok\":true,\"thoughtCount\":" + thoughts.size()
+                + ",\"dailyLimit\":" + DAILY_LIMIT
+                + ",\"activeMinutes\":" + ACTIVE_WINDOW.toMinutes() + "}");
     }
 
     private void handleThoughts(HttpExchange exchange) throws IOException {
@@ -73,6 +83,11 @@ public final class ThoughtServer {
     private void handleCreateThought(HttpExchange exchange) throws IOException {
         String body = readBody(exchange);
         String text = extractJsonString(body, "text").trim();
+        String clientId = extractJsonString(body, "clientId").trim();
+        if (clientId.isEmpty()) {
+            send(exchange, 400, jsonError("client_id_required"));
+            return;
+        }
         if (text.isEmpty()) {
             send(exchange, 400, jsonError("thought_required"));
             return;
@@ -82,10 +97,21 @@ public final class ThoughtServer {
             return;
         }
 
-        Thought incoming = new Thought(UUID.randomUUID().toString(), text, Instant.now().toString());
+        Instant now = Instant.now();
+        Thought incoming = new Thought(UUID.randomUUID().toString(), clientId, text, now.toString());
         List<Match> matches;
+        int remainingToday;
+        int activeSimilarCount;
         synchronized (thoughts) {
+            int postsToday = countPostsToday(clientId, now);
+            if (postsToday >= DAILY_LIMIT) {
+                send(exchange, 429, "{\"error\":\"daily_limit_reached\",\"dailyLimit\":" + DAILY_LIMIT
+                        + ",\"remainingToday\":0,\"resetAt\":\"" + nextUtcMidnight(now) + "\"}");
+                return;
+            }
             matches = thoughts.stream()
+                    .filter(existing -> !existing.clientId().equals(clientId))
+                    .filter(existing -> isActive(existing, now))
                     .map(existing -> new Match(existing, similarity(text, existing.text())))
                     .filter(match -> match.score() > 0)
                     .sorted(Comparator.comparingDouble(Match::score).reversed())
@@ -93,10 +119,16 @@ public final class ThoughtServer {
                     .toList();
             thoughts.add(incoming);
             append(incoming);
+            remainingToday = DAILY_LIMIT - postsToday - 1;
+            activeSimilarCount = activeSimilarCount(incoming, now);
         }
 
         StringBuilder json = new StringBuilder();
-        json.append("{\"thought\":").append(incoming.toJson()).append(",\"matches\":[");
+        json.append("{\"thought\":").append(incoming.toJson(activeSimilarCount))
+                .append(",\"dailyLimit\":").append(DAILY_LIMIT)
+                .append(",\"remainingToday\":").append(remainingToday)
+                .append(",\"activeMinutes\":").append(ACTIVE_WINDOW.toMinutes())
+                .append(",\"matches\":[");
         for (int i = 0; i < matches.size(); i++) {
             if (i > 0) {
                 json.append(',');
@@ -110,17 +142,26 @@ public final class ThoughtServer {
     }
 
     private void handleListThoughts(HttpExchange exchange) throws IOException {
+        String clientId = queryParams(exchange).getOrDefault("clientId", "");
+        Instant now = Instant.now();
         StringBuilder json = new StringBuilder("{\"thoughts\":[");
         synchronized (thoughts) {
-            int start = Math.max(0, thoughts.size() - 50);
-            for (int i = thoughts.size() - 1; i >= start; i--) {
-                if (i < thoughts.size() - 1) {
+            int written = 0;
+            for (int i = thoughts.size() - 1; i >= 0 && written < 50; i--) {
+                Thought thought = thoughts.get(i);
+                if (!clientId.isEmpty() && !thought.clientId().equals(clientId)) {
+                    continue;
+                }
+                if (written > 0) {
                     json.append(',');
                 }
-                json.append(thoughts.get(i).toJson());
+                json.append(thought.toJson(activeSimilarCount(thought, now)));
+                written++;
             }
         }
-        json.append("]}");
+        json.append("],\"dailyLimit\":").append(DAILY_LIMIT)
+                .append(",\"activeMinutes\":").append(ACTIVE_WINDOW.toMinutes())
+                .append("}");
         send(exchange, 200, json.toString());
     }
 
@@ -132,10 +173,11 @@ public final class ThoughtServer {
             String line;
             while ((line = reader.readLine()) != null) {
                 String id = extractJsonString(line, "id");
+                String clientId = extractJsonString(line, "clientId");
                 String text = extractJsonString(line, "text");
                 String createdAt = extractJsonString(line, "createdAt");
                 if (!id.isEmpty() && !text.isEmpty() && !createdAt.isEmpty()) {
-                    thoughts.add(new Thought(id, text, createdAt));
+                    thoughts.add(new Thought(id, clientId.isEmpty() ? "legacy" : clientId, text, createdAt));
                 }
             }
         }
@@ -148,6 +190,40 @@ public final class ThoughtServer {
             writer.write(thought.toJson());
             writer.newLine();
         }
+    }
+
+    private int countPostsToday(String clientId, Instant now) {
+        LocalDate today = LocalDate.ofInstant(now, ZoneOffset.UTC);
+        int count = 0;
+        for (Thought thought : thoughts) {
+            if (thought.clientId().equals(clientId)
+                    && LocalDate.ofInstant(Instant.parse(thought.createdAt()), ZoneOffset.UTC).equals(today)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private int activeSimilarCount(Thought thought, Instant now) {
+        int count = 0;
+        for (Thought other : thoughts) {
+            if (!other.id().equals(thought.id())
+                    && !other.clientId().equals(thought.clientId())
+                    && isActive(other, now)
+                    && similarity(thought.text(), other.text()) > 0) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static boolean isActive(Thought thought, Instant now) {
+        Instant createdAt = Instant.parse(thought.createdAt());
+        return !createdAt.isAfter(now) && createdAt.isAfter(now.minus(ACTIVE_WINDOW));
+    }
+
+    private static Instant nextUtcMidnight(Instant now) {
+        return LocalDate.ofInstant(now, ZoneOffset.UTC).plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC);
     }
 
     private static double similarity(String left, String right) {
@@ -171,6 +247,25 @@ public final class ThoughtServer {
             }
         }
         return words;
+    }
+
+    private static Map<String, String> queryParams(HttpExchange exchange) {
+        Map<String, String> params = new LinkedHashMap<>();
+        String query = exchange.getRequestURI().getRawQuery();
+        if (query == null || query.isEmpty()) {
+            return params;
+        }
+        for (String pair : query.split("&")) {
+            int equals = pair.indexOf('=');
+            String key = equals >= 0 ? pair.substring(0, equals) : pair;
+            String value = equals >= 0 ? pair.substring(equals + 1) : "";
+            params.put(urlDecode(key), urlDecode(value));
+        }
+        return params;
+    }
+
+    private static String urlDecode(String value) {
+        return URLDecoder.decode(value, StandardCharsets.UTF_8);
     }
 
     private static String readBody(HttpExchange exchange) throws IOException {
@@ -234,9 +329,16 @@ public final class ThoughtServer {
         return "{\"error\":\"" + code + "\"}";
     }
 
-    private record Thought(String id, String text, String createdAt) {
+    private record Thought(String id, String clientId, String text, String createdAt) {
         String toJson() {
-            return "{\"id\":\"" + escape(id) + "\",\"text\":\"" + escape(text) + "\",\"createdAt\":\"" + escape(createdAt) + "\"}";
+            return toJson(-1);
+        }
+
+        String toJson(int activeSimilarCount) {
+            return "{\"id\":\"" + escape(id) + "\",\"clientId\":\"" + escape(clientId) + "\",\"text\":\""
+                    + escape(text) + "\",\"createdAt\":\"" + escape(createdAt) + "\""
+                    + (activeSimilarCount >= 0 ? ",\"activeSimilarCount\":" + activeSimilarCount : "")
+                    + "}";
         }
     }
 

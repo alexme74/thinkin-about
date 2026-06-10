@@ -9,6 +9,15 @@ Client-server Android app for comparing a user's thought with thoughts submitted
 
 The Android emulator can reach a server running on this Mac at `http://10.0.2.2:8080`, which is the default client URL.
 
+## App behavior
+
+- The connection URL is hidden in the Android options menu under `Connection`.
+- The options menu also switches between light and dark styles.
+- Each client can post 3 thoughts per UTC day.
+- Thoughts are active for 30 minutes.
+- Matching only compares against active thoughts from other clients.
+- The history view shows your thoughts and how many similar active thoughts exist right now.
+
 ## Build
 
 ```sh
@@ -37,7 +46,7 @@ emulator -avd Pixel_8_API_36
 ./android-client/install-apk.sh
 ```
 
-Open the app and submit a thought. The first thought is saved; later thoughts are compared with earlier ones.
+Open the app and submit a thought. The first thought is saved; later thoughts are compared with active thoughts from other clients.
 
 ## API
 
@@ -52,14 +61,16 @@ Create and compare a thought:
 ```sh
 curl -X POST http://localhost:8080/thoughts \
   -H 'Content-Type: application/json' \
-  -d '{"text":"I keep thinking about building better habits"}'
+  -d '{"clientId":"demo-client","text":"I keep thinking about building better habits"}'
 ```
 
-List recent thoughts:
+List history for a client:
 
 ```sh
-curl http://localhost:8080/thoughts
+curl 'http://localhost:8080/thoughts?clientId=demo-client'
 ```
+
+The server returns `activeSimilarCount` for history rows, `remainingToday` after posting, and `429 daily_limit_reached` after the third thought in the same UTC day.
 
 ## GitHub
 
