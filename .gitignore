@@ -1,0 +1,8 @@
+.DS_Store
+build/
+server/build/
+server/data/
+android-client/build/
+android-client/debug.keystore
+*.class
+*.apk
