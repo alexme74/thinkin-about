@@ -11,12 +11,15 @@ The Android emulator can reach a server running on this Mac at `http://10.0.2.2:
 
 ## App behavior
 
-- The connection URL is hidden in the Android options menu under `Connection`.
-- The options menu also switches between light and dark styles.
+- The Android client uses the build-time `DEFAULT_SERVER_URL`; the connection UI is intentionally hidden.
+- The options menu switches between light and dark styles and changes the app language.
+- The Android client includes a custom launcher icon.
+- Supported UI languages: English, Russian, Spanish, Chinese, Hindi, Arabic, Portuguese, French, German, and Japanese.
+- User accounts are created automatically by the server from the app's local client id; no credentials are entered by the user.
 - Each client can post 3 thoughts per UTC day.
 - Thoughts are active for 30 minutes.
 - Matching only compares against active thoughts from other clients.
-- The history view shows your thoughts and how many similar active thoughts exist right now.
+- The history view shows the current user's saved thoughts and how many similar active thoughts exist right now.
 
 ## Build
 
@@ -65,6 +68,14 @@ Health check:
 curl http://localhost:8080/health
 ```
 
+Create or refresh an automatic account:
+
+```sh
+curl -X POST http://localhost:8080/accounts \
+  -H 'Content-Type: application/json' \
+  -d '{"clientId":"demo-client"}'
+```
+
 Create and compare a thought:
 
 ```sh
@@ -80,28 +91,48 @@ curl 'http://localhost:8080/thoughts?clientId=demo-client'
 ```
 
 The server returns `activeSimilarCount` for history rows, `remainingToday` after posting, and `429 daily_limit_reached` after the third thought in the same UTC day.
+Account data is persisted in `server/data/accounts.jsonl`; thought history is persisted in `server/data/thoughts.jsonl`.
 
-## Deploy Server
+## Deploy Server To Yandex Cloud
 
-This repo includes a root `Dockerfile` and `render.yaml` for Render Web Services.
+This repo includes a root `Dockerfile` and `scripts/deploy-yandex-serverless.sh` for Yandex Cloud Serverless Containers.
 
-Render is a practical first deployment target because it can deploy Docker web services from GitHub and gives each web service an HTTPS `onrender.com` URL. The server reads the `PORT` environment variable, which Render sets for web services.
+The server reads the `PORT` environment variable and persists prototype data to a local JSONL file. Serverless Containers are suitable for a prototype, but their local filesystem should be treated as ephemeral. For production persistence, move thought storage to Yandex Managed Service for PostgreSQL or another durable store.
 
 Steps:
 
 ```sh
-git push -u origin main
+yc init
+docker --version
+yc --version
 ```
 
-Then in Render:
+Create or choose:
 
-1. Create a new Blueprint from this GitHub repository, or create a new Web Service.
-2. Use Docker runtime.
-3. Health check path: `/health`.
-4. After deploy, open `https://YOUR-SERVICE.onrender.com/health`.
-5. In the Android app, open the options menu > `Connection` and set the deployed HTTPS URL.
+- a Yandex Cloud folder id
+- a service account id that can deploy the container and pull the image
 
-Important Render free-tier notes: free web services can spin down after idle time, and free local filesystem storage is ephemeral. That is acceptable for a prototype where thoughts are only active for 30 minutes. For production persistence, move thought storage to Postgres.
+Then deploy:
+
+```sh
+export YC_FOLDER_ID=your-folder-id
+export YC_SERVICE_ACCOUNT_ID=your-service-account-id
+./scripts/deploy-yandex-serverless.sh
+```
+
+The script builds and pushes the Docker image to Yandex Container Registry, creates or updates a Serverless Container, allows public unauthenticated access, and prints the HTTPS server URL.
+
+After deployment, rebuild the Android release APK against the Yandex backend URL:
+
+```sh
+DEFAULT_SERVER_URL=https://YOUR-YANDEX-CONTAINER-URL ./android-client/build-release-apk.sh
+```
+
+Health check:
+
+```sh
+curl https://YOUR-YANDEX-CONTAINER-URL/health
+```
 
 ## GitHub
 

@@ -1,0 +1,5 @@
+.git
+.DS_Store
+android-client/build
+server/build
+server/data

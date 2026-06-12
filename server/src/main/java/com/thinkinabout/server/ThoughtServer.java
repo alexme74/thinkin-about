@@ -35,26 +35,32 @@ public final class ThoughtServer {
     private static final Duration ACTIVE_WINDOW = Duration.ofMinutes(30);
 
     private final Path dataFile;
+    private final Path accountsFile;
+    private final Map<String, UserAccount> accounts = new LinkedHashMap<>();
     private final List<Thought> thoughts = new ArrayList<>();
 
-    public ThoughtServer(Path dataFile) {
+    public ThoughtServer(Path dataFile, Path accountsFile) {
         this.dataFile = dataFile;
+        this.accountsFile = accountsFile;
     }
 
     public static void main(String[] args) throws IOException {
         int port = args.length > 0 ? Integer.parseInt(args[0]) : envPort();
         Path dataFile = args.length > 1 ? Path.of(args[1]) : Path.of("data", "thoughts.jsonl");
+        Path accountsFile = args.length > 2 ? Path.of(args[2]) : dataFile.resolveSibling("accounts.jsonl");
 
-        ThoughtServer app = new ThoughtServer(dataFile);
+        ThoughtServer app = new ThoughtServer(dataFile, accountsFile);
         app.load();
 
         HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
         server.createContext("/health", app::handleHealth);
+        server.createContext("/accounts", app::handleAccounts);
         server.createContext("/thoughts", app::handleThoughts);
         server.setExecutor(Executors.newCachedThreadPool());
         server.start();
 
         System.out.println("Thinkin' About server listening on http://0.0.0.0:" + port);
+        System.out.println("Persisting accounts to " + accountsFile.toAbsolutePath());
         System.out.println("Persisting thoughts to " + dataFile.toAbsolutePath());
     }
 
@@ -71,9 +77,26 @@ public final class ThoughtServer {
             send(exchange, 405, jsonError("method_not_allowed"));
             return;
         }
-        send(exchange, 200, "{\"ok\":true,\"thoughtCount\":" + thoughts.size()
+        send(exchange, 200, "{\"ok\":true,\"accountCount\":" + accounts.size()
+                + ",\"thoughtCount\":" + thoughts.size()
                 + ",\"dailyLimit\":" + DAILY_LIMIT
                 + ",\"activeMinutes\":" + ACTIVE_WINDOW.toMinutes() + "}");
+    }
+
+    private void handleAccounts(HttpExchange exchange) throws IOException {
+        if (!"POST".equals(exchange.getRequestMethod())) {
+            send(exchange, 405, jsonError("method_not_allowed"));
+            return;
+        }
+
+        String body = readBody(exchange);
+        String requestedId = extractJsonString(body, "clientId").trim();
+        Instant now = Instant.now();
+        UserAccount account;
+        synchronized (accounts) {
+            account = ensureAccount(requestedId, now);
+        }
+        send(exchange, 200, "{\"account\":" + account.toJson() + "}");
     }
 
     private void handleThoughts(HttpExchange exchange) throws IOException {
@@ -92,10 +115,6 @@ public final class ThoughtServer {
         String body = readBody(exchange);
         String text = extractJsonString(body, "text").trim();
         String clientId = extractJsonString(body, "clientId").trim();
-        if (clientId.isEmpty()) {
-            send(exchange, 400, jsonError("client_id_required"));
-            return;
-        }
         if (text.isEmpty()) {
             send(exchange, 400, jsonError("thought_required"));
             return;
@@ -106,33 +125,39 @@ public final class ThoughtServer {
         }
 
         Instant now = Instant.now();
-        Thought incoming = new Thought(UUID.randomUUID().toString(), clientId, text, now.toString());
+        UserAccount account;
         List<Match> matches;
         int remainingToday;
         int activeSimilarCount;
-        synchronized (thoughts) {
-            int postsToday = countPostsToday(clientId, now);
-            if (postsToday >= DAILY_LIMIT) {
-                send(exchange, 429, "{\"error\":\"daily_limit_reached\",\"dailyLimit\":" + DAILY_LIMIT
-                        + ",\"remainingToday\":0,\"resetAt\":\"" + nextUtcMidnight(now) + "\"}");
-                return;
+        Thought incoming;
+        synchronized (accounts) {
+            synchronized (thoughts) {
+                account = ensureAccount(clientId, now);
+                incoming = new Thought(UUID.randomUUID().toString(), account.id(), text, now.toString());
+                int postsToday = countPostsToday(account.id(), now);
+                if (postsToday >= DAILY_LIMIT) {
+                    send(exchange, 429, "{\"error\":\"daily_limit_reached\",\"dailyLimit\":" + DAILY_LIMIT
+                            + ",\"remainingToday\":0,\"resetAt\":\"" + nextUtcMidnight(now) + "\"}");
+                    return;
+                }
+                matches = thoughts.stream()
+                        .filter(existing -> !existing.clientId().equals(account.id()))
+                        .filter(existing -> isActive(existing, now))
+                        .map(existing -> new Match(existing, similarity(text, existing.text())))
+                        .filter(match -> match.score() > 0)
+                        .sorted(Comparator.comparingDouble(Match::score).reversed())
+                        .limit(5)
+                        .toList();
+                thoughts.add(incoming);
+                append(incoming);
+                remainingToday = DAILY_LIMIT - postsToday - 1;
+                activeSimilarCount = activeSimilarCount(incoming, now);
             }
-            matches = thoughts.stream()
-                    .filter(existing -> !existing.clientId().equals(clientId))
-                    .filter(existing -> isActive(existing, now))
-                    .map(existing -> new Match(existing, similarity(text, existing.text())))
-                    .filter(match -> match.score() > 0)
-                    .sorted(Comparator.comparingDouble(Match::score).reversed())
-                    .limit(5)
-                    .toList();
-            thoughts.add(incoming);
-            append(incoming);
-            remainingToday = DAILY_LIMIT - postsToday - 1;
-            activeSimilarCount = activeSimilarCount(incoming, now);
         }
 
         StringBuilder json = new StringBuilder();
-        json.append("{\"thought\":").append(incoming.toJson(activeSimilarCount))
+        json.append("{\"account\":").append(account.toJson())
+                .append(",\"thought\":").append(incoming.toJson(activeSimilarCount))
                 .append(",\"dailyLimit\":").append(DAILY_LIMIT)
                 .append(",\"remainingToday\":").append(remainingToday)
                 .append(",\"activeMinutes\":").append(ACTIVE_WINDOW.toMinutes())
@@ -152,28 +177,62 @@ public final class ThoughtServer {
     private void handleListThoughts(HttpExchange exchange) throws IOException {
         String clientId = queryParams(exchange).getOrDefault("clientId", "");
         Instant now = Instant.now();
+        UserAccount account;
         StringBuilder json = new StringBuilder("{\"thoughts\":[");
-        synchronized (thoughts) {
-            int written = 0;
-            for (int i = thoughts.size() - 1; i >= 0 && written < 50; i--) {
-                Thought thought = thoughts.get(i);
-                if (!clientId.isEmpty() && !thought.clientId().equals(clientId)) {
-                    continue;
+        synchronized (accounts) {
+            synchronized (thoughts) {
+                account = ensureAccount(clientId, now);
+                int written = 0;
+                for (int i = thoughts.size() - 1; i >= 0 && written < 50; i--) {
+                    Thought thought = thoughts.get(i);
+                    if (!thought.clientId().equals(account.id())) {
+                        continue;
+                    }
+                    if (written > 0) {
+                        json.append(',');
+                    }
+                    json.append(thought.toJson(activeSimilarCount(thought, now)));
+                    written++;
                 }
-                if (written > 0) {
-                    json.append(',');
-                }
-                json.append(thought.toJson(activeSimilarCount(thought, now)));
-                written++;
             }
         }
-        json.append("],\"dailyLimit\":").append(DAILY_LIMIT)
+        json.append("],\"account\":").append(account.toJson())
+                .append(",\"dailyLimit\":").append(DAILY_LIMIT)
                 .append(",\"activeMinutes\":").append(ACTIVE_WINDOW.toMinutes())
                 .append("}");
         send(exchange, 200, json.toString());
     }
 
     private void load() throws IOException {
+        loadAccounts();
+        loadThoughts();
+        for (Thought thought : thoughts) {
+            if (!accounts.containsKey(thought.clientId())) {
+                UserAccount account = new UserAccount(thought.clientId(), thought.createdAt(), thought.createdAt());
+                accounts.put(account.id(), account);
+                appendAccount(account);
+            }
+        }
+    }
+
+    private void loadAccounts() throws IOException {
+        if (!Files.exists(accountsFile)) {
+            return;
+        }
+        try (BufferedReader reader = Files.newBufferedReader(accountsFile, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String id = extractJsonString(line, "id");
+                String createdAt = extractJsonString(line, "createdAt");
+                String lastSeenAt = extractJsonString(line, "lastSeenAt");
+                if (!id.isEmpty() && !createdAt.isEmpty()) {
+                    accounts.put(id, new UserAccount(id, createdAt, lastSeenAt.isEmpty() ? createdAt : lastSeenAt));
+                }
+            }
+        }
+    }
+
+    private void loadThoughts() throws IOException {
         if (!Files.exists(dataFile)) {
             return;
         }
@@ -191,11 +250,34 @@ public final class ThoughtServer {
         }
     }
 
+    private UserAccount ensureAccount(String requestedId, Instant now) throws IOException {
+        String id = requestedId.isBlank() ? UUID.randomUUID().toString() : requestedId;
+        UserAccount existing = accounts.get(id);
+        if (existing != null) {
+            UserAccount updated = new UserAccount(existing.id(), existing.createdAt(), now.toString());
+            accounts.put(id, updated);
+            return updated;
+        }
+        UserAccount created = new UserAccount(id, now.toString(), now.toString());
+        accounts.put(id, created);
+        appendAccount(created);
+        return created;
+    }
+
     private void append(Thought thought) throws IOException {
         Files.createDirectories(dataFile.getParent());
         try (BufferedWriter writer = Files.newBufferedWriter(dataFile, StandardCharsets.UTF_8,
                 Files.exists(dataFile) ? java.nio.file.StandardOpenOption.APPEND : java.nio.file.StandardOpenOption.CREATE)) {
             writer.write(thought.toJson());
+            writer.newLine();
+        }
+    }
+
+    private void appendAccount(UserAccount account) throws IOException {
+        Files.createDirectories(accountsFile.getParent());
+        try (BufferedWriter writer = Files.newBufferedWriter(accountsFile, StandardCharsets.UTF_8,
+                Files.exists(accountsFile) ? java.nio.file.StandardOpenOption.APPEND : java.nio.file.StandardOpenOption.CREATE)) {
+            writer.write(account.toJson());
             writer.newLine();
         }
     }
@@ -351,6 +433,13 @@ public final class ThoughtServer {
     }
 
     private record Match(Thought thought, double score) {
+    }
+
+    private record UserAccount(String id, String createdAt, String lastSeenAt) {
+        String toJson() {
+            return "{\"id\":\"" + escape(id) + "\",\"createdAt\":\"" + escape(createdAt)
+                    + "\",\"lastSeenAt\":\"" + escape(lastSeenAt) + "\"}";
+        }
     }
 
     private static String escape(String value) {
